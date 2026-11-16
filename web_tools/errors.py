@@ -15,6 +15,14 @@ def errors_handler(req):
         raise req
         # raise ErrorNoImplementado(req.url, req.code)
 
+class TooManyRedirecciones(Exception):
+    """La URL encadena mas redirecciones de las permitidas (o entra en bucle)."""
+    def __init__(self, url, historial: list|None = None):
+        self.url = url
+        self.historial: list = list(historial) if historial else []
+        camino = ' -> '.join(f'{codigo} {destino}' for codigo, destino in self.historial)
+        super().__init__(f'Demasiadas redirecciones desde {url}' + (f': {camino}' if camino else ''))
+
 class UrlPerdida(Exception):
     def __init__(self, url):
         super().__init__(f"La URL no existe mas")

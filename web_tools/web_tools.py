@@ -11,12 +11,12 @@ from functools import lru_cache
 from typing import Dict, Self
 from http import cookiejar
 from urllib.parse import quote, urlparse, unquote
-from threading import Thread, Lock
+from threading import Thread, Lock, local
 from pathlib import Path
 from ..logger import debug_print
 from .responses import Response
 
-from .errors import errors_handler
+from .errors import errors_handler, TooManyRedirecciones
 
 DEFAULT_HEADERS: dict = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36',
@@ -119,9 +119,36 @@ def check_update(program_name:str,version_actual:str,version_deseada='last'):
 def contexto_por_defecto():
     return ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=certifi.where())
 
+class _Redirecciones(urllib.request.HTTPRedirectHandler):
+    """Sigue los redirects como urllib, pero apunta el camino recorrido.
+
+    El historial va en `threading.local` porque el opener se comparte entre los
+    hilos de descarga y cada uno tiene que ver solo su propia cadena.
+    """
+
+    def __init__(self, max_redirects: int = 10):
+        self.max_redirections = int(max_redirects)
+        self.__camino = local()
+
+    def reiniciar(self) -> None:
+        self.__camino.historial = []
+
+    def historial(self) -> list:
+        return list(getattr(self.__camino, 'historial', []))
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        nuevo = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if nuevo is not None:
+            camino = getattr(self.__camino, 'historial', None)
+            if camino is not None:
+                camino.append((code, nuevo.full_url))
+        return nuevo
+
+
 class Http_Session:
-    def __init__(self, certificate_file=None, verify=True):
+    def __init__(self, certificate_file=None, verify=True, max_redirects: int = 10):
         self.session = cookiejar.CookieJar()
+        self.max_redirects: int = int(max_redirects)
         if verify and not certificate_file:
             # solo lectura: se comparte entre todas las sesiones
             self.ssl_context = contexto_por_defecto()
@@ -134,20 +161,38 @@ class Http_Session:
             if certificate_file:
                 self.ssl_context.load_verify_locations(certificate_file)
 
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.session),urllib.request.HTTPHandler(),urllib.request.HTTPSHandler(context=self.ssl_context))
-        self.__headers = {'User-Agent': 'Mozilla/5.0'}
+        self.__redirecciones = _Redirecciones(self.max_redirects)
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.session),
+            urllib.request.HTTPHandler(),
+            urllib.request.HTTPSHandler(context=self.ssl_context),
+            self.__redirecciones,
+        )
+        # las mismas cabeceras que usan las funciones sueltas del modulo: con un
+        # 'Mozilla/5.0' pelado hay webs que devuelven un aviso en vez del archivo
+        self.__headers = dict(DEFAULT_HEADERS)
     
     def head(self, url, timeout=10, headers: dict = None, **kwargs) -> dict:
-        r = urllib.request.Request(url, headers=headers if headers else self.__headers, **kwargs)
-        with self.opener.open(r, timeout=timeout) as response:
-            return response.info()
+        # esto sigue haciendo un GET (como antes); lo unico que cambia es que ahora
+        # la URL final queda en `response.url` si quieres usar `get()` directamente
+        with self.get(url, timeout=timeout, headers=headers, **kwargs) as response:
+            return response.headers
 
     def get(self, url, timeout=10, headers: dict = None, params: dict = None, **kwargs) -> Response:
         if params:
             url += '?' + urllib.parse.urlencode(params, doseq=True)
         r = urllib.request.Request(url, headers=headers if headers else self.__headers, **kwargs)
+        self.__redirecciones.reiniciar()
         try:
-            return Response(self.opener.open(r, timeout=timeout))
+            respuesta = self.opener.open(r, timeout=timeout)
+            return Response(respuesta, respuesta.geturl(), self.__redirecciones.historial())
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                # urllib llega aqui cuando se pasa del tope o el Location no lleva a ningun lado
+                historial = self.__redirecciones.historial() + [(e.code, url)]
+                raise TooManyRedirecciones(url, historial) from e
+            debug_print(e,priority=2)
+            return errors_handler(e)
         except Exception as e:
             debug_print(e,priority=2)
             return errors_handler(e)
@@ -223,6 +268,8 @@ class Http_Session:
         nuevo.opener = self.opener
         nuevo.ssl_context = self.ssl_context            # se comparte
         nuevo._Http_Session__headers = dict(self._Http_Session__headers)
+        nuevo.max_redirects = self.max_redirects
+        nuevo._Http_Session__redirecciones = self.__redirecciones
         return nuevo
 
     def __del__(self):
