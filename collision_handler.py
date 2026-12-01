@@ -96,9 +96,32 @@ class Collision_handler:
         for k in objs_to_delete:
             self.del_element(k)
 
-    def move_obj(self,id_obj,r):
-        obj = self.del_element(id_obj)
-        self.add_element(id_obj, r, obj["additional_info"])
+    def update_element(self, id_obj, rect) -> bool:
+        """Mueve un objeto. Si sigue en las mismas celdas, no toca el índice."""
+        obj = self.objects[id_obj]
+        nuevo = Rect(*rect)
+        row_min, row_max, col_min, col_max = self.get_zones_matrix_number_in(nuevo)
+        zonas_nuevas = {
+            (x, y)
+            for y in range(int(row_min), int(row_max) + 1)
+            for x in range(int(col_min), int(col_max) + 1)
+        }
+
+        if zonas_nuevas == obj["zones"]:        # el caso mayoritario: mismo sitio
+            obj["rect"] = nuevo                 # una asignación, sin sets ni dicts
+            return False
+
+        for (x, y) in obj["zones"] - zonas_nuevas:      # sale de estas celdas
+            self.zone_matrix[y][x].objs.discard(id_obj)
+        for (x, y) in zonas_nuevas - obj["zones"]:      # entra en estas
+            self.zone_matrix[y][x].objs.add(id_obj)
+        obj["rect"] = nuevo
+        obj["zones"] = zonas_nuevas
+        return True
+
+
+    def move_obj(self, id_obj, r):
+        return self.update_element(id_obj, r)
 
     def get_all_zones_rects(self):
         "Return : gets all zones rects"
