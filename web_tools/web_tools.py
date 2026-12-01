@@ -130,8 +130,10 @@ class _Redirecciones(urllib.request.HTTPRedirectHandler):
         self.max_redirections = int(max_redirects)
         self.__camino = local()
 
-    def reiniciar(self) -> None:
+    def reiniciar(self, url_original: str|None = None) -> None:
         self.__camino.historial = []
+        if url_original:
+            self.__camino.historial.append(('inicio', url_original))
 
     def historial(self) -> list:
         return list(getattr(self.__camino, 'historial', []))
@@ -171,30 +173,36 @@ class Http_Session:
         # las mismas cabeceras que usan las funciones sueltas del modulo: con un
         # 'Mozilla/5.0' pelado hay webs que devuelven un aviso en vez del archivo
         self.__headers = dict(DEFAULT_HEADERS)
-    
-    def head(self, url, timeout=10, headers: dict = None, **kwargs) -> dict:
-        # esto sigue haciendo un GET (como antes); lo unico que cambia es que ahora
-        # la URL final queda en `response.url` si quieres usar `get()` directamente
-        with self.get(url, timeout=timeout, headers=headers, **kwargs) as response:
-            return response.headers
-
+        
     def get(self, url, timeout=10, headers: dict = None, params: dict = None, **kwargs) -> Response:
         if params:
             url += '?' + urllib.parse.urlencode(params, doseq=True)
-        r = urllib.request.Request(url, headers=headers if headers else self.__headers, **kwargs)
-        self.__redirecciones.reiniciar()
+        cabeceras = {**self.__headers, **(headers or {})}          # ← merge
+        r = urllib.request.Request(url, headers=cabeceras, **kwargs)
+        self.__redirecciones.reiniciar(url)
         try:
             respuesta = self.opener.open(r, timeout=timeout)
             return Response(respuesta, respuesta.geturl(), self.__redirecciones.historial())
         except urllib.error.HTTPError as e:
             if e.code in (301, 302, 303, 307, 308):
-                # urllib llega aqui cuando se pasa del tope o el Location no lleva a ningun lado
                 historial = self.__redirecciones.historial() + [(e.code, url)]
                 raise TooManyRedirecciones(url, historial) from e
-            debug_print(e,priority=2)
+            debug_print(e, self.__redirecciones.historial(), priority=2)
             return errors_handler(e)
         except Exception as e:
-            debug_print(e,priority=2)
+            debug_print(e, self.__redirecciones.historial(), priority=2)
+            return errors_handler(e)
+
+
+    def head(self, url, timeout=10, headers=None, **kwargs) -> dict:
+        cabeceras = {**self.__headers, **(headers or {})}          # ← merge
+        r = urllib.request.Request(url, method='HEAD', headers=cabeceras, **kwargs)
+        self.__redirecciones.reiniciar(url)
+        try:
+            with self.opener.open(r, timeout=timeout) as resp:
+                return resp.headers
+        except urllib.error.HTTPError as e:
+            debug_print(e, self.__redirecciones.historial(), priority=2)
             return errors_handler(e)
     
     def post(self, url, data = None, timeout=10, headers = None, parser='json', **kwargs) -> Response:

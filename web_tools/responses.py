@@ -33,7 +33,7 @@ class Response:
     
     @property
     def headers(self):
-        return self.response.info()
+        return self.response.headers
     
     @property
     def reason(self):
